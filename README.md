@@ -6,15 +6,11 @@ Werkt op Windows (NTFS, via `FSCTL_SET_ZERO_DATA`) en Linux (ext4, xfs, btrfs, t
 
 ## Installeren (Windows)
 
-Download `spacezip.exe` en `install.ps1` uit de [releases](https://github.com/JustMrKoala/SpaceZip/releases). Zet ze in dezelfde map en voer uit:
+Download `Setup.exe` uit de [releases](https://github.com/JustMrKoala/SpaceZip/releases) en dubbelklik erop.
 
-```powershell
-.\install.ps1
-```
+De installer kopieert het programma naar `%LOCALAPPDATA%\Programs\SpaceZip` en vraagt per stap of je de PATH-regel en het rechtermuisklikmenu wilt. Het werkt zonder beheerdersrechten. Verwijderen kan met `.\install.ps1 -Uninstall` uit de map waar `install.ps1` staat (die zit in `Setup.exe` en wordt tijdens het installeren uitgepakt, of je kunt hem uit deze repo halen).
 
-Het script kopieert het programma naar `%LOCALAPPDATA%\Programs\SpaceZip` en vraagt per stap of je de PATH-regel en het rechtermuisklikmenu wilt. Het werkt zonder beheerdersrechten. Verwijderen kan met `.\install.ps1 -Uninstall`.
-
-`spacezip.exe` is een losse executable zonder externe DLL's, dus het hoeft niet naast andere bestanden te staan.
+Het Setup.exe bouw je zelf met `installer\build-setup.ps1` (na `cargo build --release`). Dat gebruikt IExpress, dat in Windows zit.
 
 ## Bouwen
 
