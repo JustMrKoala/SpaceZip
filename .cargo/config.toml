@@ -1,0 +1,4 @@
+# Statisch linken met de C-runtime, zodat spacezip.exe zonder VCRUNTIME140.dll draait
+# op een Windows-machine zonder Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

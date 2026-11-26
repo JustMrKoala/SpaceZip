@@ -1,0 +1,14 @@
+# Build output
+/target/
+
+# Test and benchmark data (large, generated)
+*.zip
+out/
+out_*/
+bench/last_stdout.txt
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
