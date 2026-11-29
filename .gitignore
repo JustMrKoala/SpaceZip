@@ -3,6 +3,8 @@
 
 # Test and benchmark data (large, generated)
 *.zip
+bench/*.rar
+bench/src/
 out/
 out_*/
 bench/last_stdout.txt

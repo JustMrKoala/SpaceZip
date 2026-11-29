@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Sparse package: it holds no program files, only this manifest and a logo.
+  It gives spacezip_shell.dll (in the install folder, the "external location")
+  package identity, which Windows 11 requires for an entry in the top level of
+  the context menu. Windows only installs such a package signed, so it is
+  signed with the self-signed certificate CN=SpaceZip (see make-msix.ps1) and
+  installed for the current user only.
+  After changing this file, run installer/make-msix.ps1.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
+  <Identity
+    Name="SpaceZip.ContextMenu"
+    Publisher="CN=SpaceZip"
+    Version="0.1.0.0"
+    ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>SpaceZip</DisplayName>
+    <PublisherDisplayName>SpaceZip</PublisherDisplayName>
+    <Logo>Assets\logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="nl-nl" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+  <Applications>
+    <Application Id="SpaceZip" Executable="spacezip.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements
+        AppListEntry="none"
+        DisplayName="SpaceZip"
+        Description="Pakt archieven uit en ruimt het archief op terwijl het uitpakt"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\logo.png"
+        Square44x44Logo="Assets\logo.png" />
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type=".zip">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".rar">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".7z">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".tar">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".gz">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".tgz">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".xz">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".txz">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".zst">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".tzst">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".bz2">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".tbz2">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type=".001">
+              <desktop5:Verb Id="SpaceZip" Clsid="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="SpaceZip contextmenu">
+              <com:Class Id="5FDE8DA1-7D9C-4ADB-8032-42640E7BD1FC" Path="spacezip_shell.dll" ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

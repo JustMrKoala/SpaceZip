@@ -1,4 +1,4 @@
-//! SpaceZip: a zip extractor that can free the already processed part of the
+//! SpaceZip: a zip and RAR extractor that can free the already processed part of the
 //! archive from disk while it extracts (hole punching on NTFS), so peak disk
 //! usage is roughly max(archive, output) instead of archive + output.
 //!
@@ -26,12 +26,28 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod context_menu;
+pub mod install;
+pub mod package;
+#[cfg(windows)]
+pub mod popup;
+#[cfg(windows)]
+pub mod setup_ui;
+mod rar;
+mod seq;
+pub mod source;
+mod sevenz;
+mod tar;
+pub use tar::Compression;
+#[cfg(windows)]
+pub(crate) mod registry;
 
-type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
 /// Read buffer for the archive (the default 8 KiB means many small reads).
 const READ_BUF: usize = 1 << 20;
@@ -43,6 +59,9 @@ pub struct Options {
     pub consume: bool,
     /// Overwrite files that already exist in the destination.
     pub overwrite: bool,
+    /// Allow `consume` on a solid RAR archive. Every file there depends on the
+    /// ones before it, so after a failure midway the rest cannot be recovered.
+    pub allow_solid: bool,
 }
 
 /// An entry that was not extracted, with the reason why.
@@ -93,6 +112,9 @@ pub struct Report {
     /// was deleted (only in consume mode).
     pub final_allocated: Option<u64>,
     pub archive_deleted: bool,
+    /// Entries that an earlier, interrupted run had already extracted (their
+    /// part of the archive was freed). This run continued after them.
+    pub resumed: usize,
 }
 
 impl Report {
@@ -119,6 +141,9 @@ pub enum Error {
         freed_up_to: u64,
         cause: BoxErr,
         report: Report,
+        /// Whether the remaining entries can still be extracted from what is
+        /// left (false for a solid RAR archive).
+        rescuable: bool,
     },
 }
 
@@ -127,12 +152,7 @@ impl fmt::Display for Error {
         match self {
             Error::Fatal(e) => write!(f, "{e}"),
             Error::Refused(problems) => {
-                writeln!(
-                    f,
-                    "--consume geweigerd: {} entr{} kunnen niet worden uitgepakt en zouden verloren gaan.",
-                    problems.len(),
-                    if problems.len() == 1 { "y" } else { "ies" }
-                )?;
+                writeln!(f, "--consume geweigerd, anders kan er data verloren gaan:")?;
                 for p in problems {
                     writeln!(f, "  {p}")?;
                 }
@@ -143,21 +163,31 @@ impl fmt::Display for Error {
                 freed_up_to,
                 cause,
                 report,
+                rescuable,
             } => {
                 writeln!(f, "uitpakken gestopt bij '{entry}': {cause}")?;
                 writeln!(
                     f,
                     "LET OP: het archief is al deels vrijgegeven (bytes 0 tot {freed_up_to} zijn gewist)."
                 )?;
-                writeln!(
-                    f,
-                    "{} bestand(en) waren al uitgepakt. De resterende entries en de central directory zijn nog intact.",
-                    report.files
-                )?;
-                write!(
-                    f,
-                    "Het archief is niet verwijderd. Draai opnieuw zonder --consume om de resterende entries te redden."
-                )
+                if *rescuable {
+                    writeln!(
+                        f,
+                        "{} bestand(en) waren al uitgepakt. De resterende entries zijn nog intact.",
+                        report.files
+                    )?;
+                    write!(
+                        f,
+                        "Het archief is niet verwijderd. Los de oorzaak op en start dezelfde opdracht opnieuw (zelfde doelmap): spacezip gaat verder waar het stopte. Zonder --consume blijft de rest van het archief staan."
+                    )
+                } else {
+                    writeln!(
+                        f,
+                        "{} bestand(en) waren al uitgepakt. Dit is een solid archief, een gecomprimeerde stream of een meerdelig archief: de rest is niet meer los uit te pakken.",
+                        report.files
+                    )?;
+                    write!(f, "Het archief is niet verwijderd.")
+                }
             }
         }
     }
@@ -166,25 +196,121 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     File,
     Dir,
 }
 
-/// Metadata per zip entry, collected up front from the central directory.
-struct Entry {
-    index: usize,
-    header_start: u64,
-    compressed_size: u64,
-    size: u64,
-    kind: Kind,
-    name: String,
-    out_path: Option<PathBuf>,
+/// Metadata per entry, collected up front (zip: central directory, RAR: headers).
+pub(crate) struct Entry {
+    pub(crate) index: usize,
+    pub(crate) header_start: u64,
+    pub(crate) compressed_size: u64,
+    pub(crate) size: u64,
+    pub(crate) kind: Kind,
+    pub(crate) name: String,
+    pub(crate) out_path: Option<PathBuf>,
     /// Why this entry will not be extracted, decided in the preflight.
-    skip: Option<String>,
+    pub(crate) skip: Option<String>,
+    /// Already extracted by an earlier run that stopped halfway: its part of
+    /// the archive is freed, so it is skipped without a problem.
+    pub(crate) done: bool,
 }
 
-/// Extracts `archive_path` into `dest`.
+/// Archive formats SpaceZip can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Rar,
+    SevenZ,
+    Tar,
+    /// gzip, xz, zstd or bzip2: a compressed tar, or a single compressed file.
+    Compressed(Compression),
+}
+
+/// Recognises the format by its content, never by the extension. Anything
+/// unknown is tried as zip (which also finds a zip behind a stub, as in a
+/// self-extracting exe).
+pub fn detect_format(archive_path: &Path) -> io::Result<Format> {
+    let mut buf = [0u8; 512];
+    let mut f = File::open(archive_path)?;
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    let head = &buf[..n];
+    Ok(if head.starts_with(b"Rar!\x1a\x07") {
+        Format::Rar
+    } else if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        Format::SevenZ
+    } else if head.starts_with(b"PK") {
+        Format::Zip
+    } else if let Some(c) = Compression::sniff(head) {
+        Format::Compressed(c)
+    } else if tar::looks_like_tar(head) {
+        Format::Tar
+    } else if n == buf.len() && head.iter().all(|&b| b == 0) && first_data_is_tar(&mut f)? {
+        // A tar whose start was freed by an aborted consume run.
+        Format::Tar
+    } else {
+        Format::Zip
+    })
+}
+
+/// Skips zero blocks (a freed start reads as zeros, and fast) and checks
+/// whether the first block with data is a tar header.
+fn first_data_is_tar(f: &mut File) -> io::Result<bool> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut block = [0u8; 512];
+    loop {
+        if let Err(e) = r.read_exact(&mut block) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof { Ok(false) } else { Err(e) };
+        }
+        if block.iter().any(|&b| b != 0) {
+            return Ok(tar::looks_like_tar(&block));
+        }
+    }
+}
+
+/// Folder name for "extract to folder": the archive name without its
+/// archive extensions. `foto.tar.gz`, `foto.7z.001` and `foto.part1.rar` all
+/// become `foto`; a single compressed file keeps its own extension
+/// (`schijf.img.xz` becomes `schijf.img`).
+pub fn folder_name(archive: &Path) -> Option<String> {
+    let mut name = archive.file_name()?.to_string_lossy().into_owned();
+    let strip = |name: &mut String, exts: &[&str]| -> bool {
+        let lower = name.to_lowercase();
+        for ext in exts {
+            if lower.ends_with(ext) && lower.len() > ext.len() {
+                name.truncate(name.len() - ext.len());
+                return true;
+            }
+        }
+        false
+    };
+    if strip(&mut name, &[".001"]) {
+        // The split set's own extension follows below.
+    }
+    if strip(&mut name, &[".tgz", ".txz", ".tzst", ".tbz2", ".tbz", ".zip", ".rar", ".7z", ".tar"]) {
+        // RAR sets: foto.part1.rar.
+        let lower = name.to_lowercase();
+        if let Some(i) = lower.rfind(".part") {
+            if lower[i + 5..].chars().all(|c| c.is_ascii_digit()) && lower.len() > i + 5 {
+                name.truncate(i);
+            }
+        }
+    } else if strip(&mut name, &[".gz", ".xz", ".zst", ".bz2"]) {
+        strip(&mut name, &[".tar"]);
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+/// Extracts `archive_path` (zip, RAR, 7z, tar, compressed tar or a single
+/// compressed file) into `dest`.
 ///
 /// `progress` is called after every entry. In normal mode problems with single
 /// entries are collected in [`Report::problems`] and extraction continues.
@@ -192,14 +318,76 @@ pub fn extract(
     archive_path: &Path,
     dest: &Path,
     opts: &Options,
+    progress: impl FnMut(&Progress),
+) -> Result<Report, Error> {
+    extract_live(archive_path, dest, opts, progress, None)
+}
+
+/// Like [`extract`], and also keeps `live` at the number of bytes written so
+/// far while an entry is being written. `progress` only comes after each
+/// entry; `live` lets a display move during one big file too.
+pub fn extract_live(
+    archive_path: &Path,
+    dest: &Path,
+    opts: &Options,
+    progress: impl FnMut(&Progress),
+    live: Option<Arc<AtomicU64>>,
+) -> Result<Report, Error> {
+    let format = detect_format(archive_path)
+        .map_err(|e| Error::Fatal(format!("kan archief niet openen: {e}").into()))?;
+    match format {
+        Format::Zip => extract_zip(archive_path, dest, opts, progress, live),
+        Format::Rar => rar::extract(archive_path, dest, opts, progress, live),
+        Format::SevenZ => sevenz::extract(archive_path, dest, opts, progress, live),
+        Format::Tar => tar::extract(archive_path, dest, opts, progress, live, None),
+        Format::Compressed(c) => tar::extract(archive_path, dest, opts, progress, live, Some(c)),
+    }
+}
+
+/// Opens the archive for punching and checks that the file system can do it.
+/// Called before the destination is created, so a refusal changes nothing.
+pub(crate) fn open_for_punching(archive_path: &Path) -> Result<source::Target, Error> {
+    open_parts_for_punching(&source::parts(archive_path))
+}
+
+/// Like [`open_for_punching`] for an explicit list of parts (RAR volumes).
+pub(crate) fn open_parts_for_punching(parts: &[PathBuf]) -> Result<source::Target, Error> {
+    let mut target: Option<source::Target> = None;
+    for part in parts {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)
+            .map_err(|e| Error::Fatal(format!("kan archief niet schrijfbaar openen: {e}").into()))?;
+        set_sparse(&f).map_err(|e| {
+            Error::Fatal(
+                format!(
+                    "dit bestandssysteem ondersteunt geen hole punching (nodig: NTFS op Windows, of ext4, xfs, btrfs of tmpfs op Linux): {e}"
+                )
+                .into(),
+            )
+        })?;
+        let io_err = |e: io::Error| Error::Fatal(e.to_string().into());
+        match target.as_mut() {
+            None => target = Some(source::Target::single(f, part).map_err(io_err)?),
+            Some(t) => t.add(f, part).map_err(io_err)?,
+        }
+    }
+    target.ok_or_else(|| Error::Fatal("archief niet gevonden".into()))
+}
+
+fn extract_zip(
+    archive_path: &Path,
+    dest: &Path,
+    opts: &Options,
     mut progress: impl FnMut(&Progress),
+    live: Option<Arc<AtomicU64>>,
 ) -> Result<Report, Error> {
     let fatal = |e: BoxErr| Error::Fatal(e);
 
-    let archive_len = fs::metadata(archive_path)
-        .map_err(|e| Error::Fatal(format!("kan archief niet openen: {e}").into()))?
-        .len();
-    let file = File::open(archive_path)
+    let archive_len = source::total_len(archive_path)
+        .map_err(|e| Error::Fatal(format!("kan archief niet openen: {e}").into()))?;
+    let file = source::Concat::open(archive_path)
         .map_err(|e| Error::Fatal(format!("kan archief niet openen: {e}").into()))?;
     let mut archive = zip::ZipArchive::new(BufReader::with_capacity(READ_BUF, file))
         .map_err(|e| Error::Fatal(format!("geen geldig zip-archief: {e}").into()))?;
@@ -208,8 +396,22 @@ pub fn extract(
     // Process in on-disk order so that everything before the current entry is already consumed.
     entries.sort_by_key(|e| e.header_start);
 
+    // A consume run that stopped halfway (crash, power cut, Ctrl+C) left the
+    // start of the archive freed. It only freed entries that were safely on
+    // disk, so those are done; the rest is extracted again, and a half written
+    // file from that run may be overwritten.
+    let freed = freed_prefix(archive_path).map_err(|e| fatal(e.into()))?;
+    let mut resume = false;
+    for e in entries.iter_mut() {
+        if e.header_start < freed {
+            e.done = true;
+            resume = true;
+        }
+    }
+    let opts = &Options { overwrite: opts.overwrite || resume, ..opts.clone() };
+
     // Second handle for reading local headers, so the zip reader's position is not disturbed.
-    let mut header_reader = File::open(archive_path).map_err(|e| fatal(e.into()))?;
+    let mut header_reader = source::Concat::open(archive_path).map_err(|e| fatal(e.into()))?;
     // An unreadable local header is only fatal for consume mode (which needs the
     // exact end of every entry). In normal mode the entry itself will fail and be
     // reported, which also lets you rescue the rest of a half consumed archive.
@@ -222,6 +424,8 @@ pub fn extract(
         .collect();
 
     preflight(&mut entries, opts.overwrite);
+    let mut early_problems = Vec::new();
+    let resumed = check_done(&mut entries, &mut early_problems)?;
 
     // The zip crate keeps only the last of several entries with exactly the same
     // name. Count the records in the central directory to notice hidden ones.
@@ -253,7 +457,7 @@ pub fn extract(
             p.reason.push_str(" (gebruik --overwrite als dat de bedoeling is)");
             refused.push(p);
         }
-        for (e, end) in entries.iter().zip(&ends) {
+        for (e, end) in entries.iter().zip(&ends).filter(|(e, _)| !e.done) {
             if let Err(reason) = end {
                 refused.push(Problem {
                     name: e.name.clone(),
@@ -263,6 +467,9 @@ pub fn extract(
         }
         // Ranges must not overlap, otherwise freeing one entry would destroy the next.
         for i in 1..entries.len() {
+            if entries[i - 1].done {
+                continue;
+            }
             if let Ok(prev_end) = ends[i - 1] {
                 if entries[i].header_start < prev_end {
                     refused.push(Problem {
@@ -287,20 +494,7 @@ pub fn extract(
 
     // Checked before the destination is created, so a refusal changes nothing.
     let punch_handle = if opts.consume {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(archive_path)
-            .map_err(|e| Error::Fatal(format!("kan archief niet schrijfbaar openen: {e}").into()))?;
-        set_sparse(&f).map_err(|e| {
-            Error::Fatal(
-                format!(
-                    "dit bestandssysteem ondersteunt geen hole punching (nodig: NTFS op Windows, of ext4, xfs, btrfs of tmpfs op Linux): {e}"
-                )
-                .into(),
-            )
-        })?;
-        Some(f)
+        Some(open_for_punching(archive_path)?)
     } else {
         None
     };
@@ -317,17 +511,34 @@ pub fn extract(
     if !opts.consume {
         report.problems.extend(hidden_problem);
     }
+    report.problems.extend(early_problems);
+    report.resumed = resumed;
     // In normal mode the archive is untouched: count its logical size (Linux
     // would otherwise round up to whole blocks and make the peak exceed A+B).
     let mut allocated = if opts.consume {
-        allocated_size(archive_path).unwrap_or(archive_len)
+        source::allocated(archive_path).unwrap_or(archive_len)
     } else {
         archive_len
     };
     report.peak = allocated;
-    let mut freer = punch_handle.map(|f| Freer::new(f, archive_len, entries.len()));
+    let mut freer = punch_handle.map(|f| {
+        let mut fr = Freer::new(f, archive_len, entries.len());
+        fr.start_at(freed);
+        fr
+    });
 
     for (i, e) in entries.iter().enumerate() {
+        if e.done {
+            progress(&Progress {
+                done: i + 1,
+                total: entries.len(),
+                name: &e.name,
+                written: report.written,
+                total_bytes,
+                archive_allocated: allocated,
+            });
+            continue;
+        }
         let outcome: Result<Option<File>, BoxErr> = match (&e.skip, &e.out_path) {
             (Some(reason), _) => {
                 report.problems.push(Problem {
@@ -345,7 +556,7 @@ pub fn extract(
                     })
                     .map_err(Into::into),
                 Kind::File => {
-                    extract_file(&mut archive, e.index, out_path, opts, &mut report.written).map(
+                    extract_file(&mut archive, e.index, out_path, opts, &mut report.written, live.as_deref()).map(
                         |f| {
                             report.files += 1;
                             Some(f)
@@ -373,12 +584,12 @@ pub fn extract(
             let end = *ends[i].as_ref().expect("checked in the consume preflight");
             fr.push(e.name.clone(), end, out_file);
             // Highest point for this entry: its output is written, its input not yet freed.
-            allocated = allocated_size(archive_path).unwrap_or(allocated);
+            allocated = source::allocated(archive_path).unwrap_or(allocated);
             report.peak = report.peak.max(allocated + report.written);
             if let Err((name, cause)) = fr.advance(false) {
                 return Err(freer.take().unwrap().abort(name, cause, report));
             }
-            allocated = allocated_size(archive_path).unwrap_or(allocated);
+            allocated = source::allocated(archive_path).unwrap_or(allocated);
         } else {
             drop(out_file);
             report.peak = report.peak.max(allocated + report.written);
@@ -398,20 +609,21 @@ pub fn extract(
         if let Err((name, cause)) = fr.advance(true) {
             return Err(fr.abort(name, cause, report));
         }
-        if let Err(cause) = fr.punch_to(archive_len) {
+        if let Err(cause) = fr.punch_rest(archive_len) {
             return Err(fr.abort("(central directory)".into(), cause, report));
         }
-        report.final_allocated = allocated_size(archive_path).ok();
+        report.final_allocated = source::allocated(archive_path).ok();
         fr.finish();
         drop(archive);
         drop(header_reader);
         // Problems cannot occur here (consume mode aborts on them), but stay safe.
         if report.problems.is_empty() {
-            fs::remove_file(archive_path).map_err(|e| Error::ConsumeAborted {
+            source::remove(archive_path).map_err(|e| Error::ConsumeAborted {
                 entry: "(verwijderen)".into(),
                 freed_up_to: archive_len,
                 cause: format!("alles is uitgepakt, maar het lege archief kon niet worden verwijderd: {e}").into(),
                 report: report.clone(),
+                rescuable: true,
             })?;
             report.archive_deleted = true;
         }
@@ -429,11 +641,19 @@ pub fn extract(
 /// the archive range of an entry is freed once it and all entries before it are
 /// synced. The amount of archive waiting for syncs is bounded, which bounds the
 /// extra peak usage.
-struct Freer {
-    file: File,
+///
+/// Two ways to free an entry: contiguously from the frontier up to its end (zip,
+/// whose central directory at the end is all a later rescue run needs), or only
+/// its data range, leaving the header in front of it in place (RAR, whose
+/// reader parses every header from the start). In the second mode the headers
+/// are freed by [`Freer::punch_rest`] at the very end.
+pub(crate) struct Freer {
+    file: source::Target,
     frontier: u64,
     /// Per entry, in on-disk order.
     ends: Vec<u64>,
+    /// Start of the entry's data when only the data is freed (headers kept).
+    starts: Vec<Option<u64>>,
     sizes: Vec<u64>,
     names: Vec<String>,
     durable: Vec<bool>,
@@ -450,7 +670,7 @@ struct Freer {
 impl Freer {
     const MAX_FILES: usize = 64;
 
-    fn new(file: File, archive_len: u64, n: usize) -> Freer {
+    pub(crate) fn new(file: source::Target, archive_len: u64, n: usize) -> Freer {
         let (tx, worker_rx) = std::sync::mpsc::channel::<(usize, File)>();
         let (worker_tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -466,6 +686,7 @@ impl Freer {
             file,
             frontier: 0,
             ends: Vec::with_capacity(n),
+            starts: Vec::with_capacity(n),
             sizes: Vec::with_capacity(n),
             names: Vec::with_capacity(n),
             durable: Vec::with_capacity(n),
@@ -479,11 +700,28 @@ impl Freer {
         }
     }
 
+    /// Everything before `offset` was freed by an earlier run.
+    pub(crate) fn start_at(&mut self, offset: u64) {
+        self.frontier = self.frontier.max(offset);
+    }
+
     /// Registers the next entry in on-disk order. `out` is its output file, if any.
-    fn push(&mut self, name: String, end: u64, out: Option<File>) {
+    /// Frees contiguously from the frontier up to `end`.
+    pub(crate) fn push(&mut self, name: String, end: u64, out: Option<File>) {
+        self.push_inner(name, None, end, out)
+    }
+
+    /// Like [`Freer::push`], but frees only `data_start..end` and keeps what lies
+    /// before it (the entry's header).
+    pub(crate) fn push_data(&mut self, name: String, data_start: u64, end: u64, out: Option<File>) {
+        self.push_inner(name, Some(data_start), end, out)
+    }
+
+    fn push_inner(&mut self, name: String, start: Option<u64>, end: u64, out: Option<File>) {
         let i = self.ends.len();
         let size = end.saturating_sub(self.ends.last().copied().unwrap_or(0));
         self.ends.push(end);
+        self.starts.push(start);
         self.sizes.push(size);
         self.names.push(name);
         match out {
@@ -500,7 +738,7 @@ impl Freer {
 
     /// Collects finished syncs and frees everything that became safe. Blocks while
     /// too much is in flight, or until everything is synced when `all` is set.
-    fn advance(&mut self, all: bool) -> Result<(), (String, BoxErr)> {
+    pub(crate) fn advance(&mut self, all: bool) -> Result<(), (String, BoxErr)> {
         loop {
             let must_wait = self.in_flight > 0
                 && (all
@@ -530,7 +768,20 @@ impl Freer {
         }
         let mut new_end = None;
         while self.head < self.durable.len() && self.durable[self.head] {
-            new_end = Some(self.ends[self.head]);
+            let i = self.head;
+            match self.starts[i] {
+                None => new_end = Some(self.ends[i]),
+                Some(start) => {
+                    if let Some(end) = new_end.take() {
+                        self.punch_to(end).map_err(|e| (self.names[i].clone(), e))?;
+                    }
+                    if self.ends[i] > start {
+                        let end = self.ends[i];
+                        self.file.punch(start, end).map_err(|e| (self.names[i].clone(), e))?;
+                    }
+                    self.frontier = self.frontier.max(self.ends[i]);
+                }
+            }
             self.head += 1;
         }
         if let Some(end) = new_end {
@@ -541,16 +792,39 @@ impl Freer {
         Ok(())
     }
 
-    fn punch_to(&mut self, end: u64) -> Result<(), BoxErr> {
+    /// Frees everything that is left once all entries are out: from the frontier
+    /// to `len`, or the whole file when headers were kept.
+    pub(crate) fn punch_rest(&mut self, len: u64) -> Result<(), BoxErr> {
+        if self.starts.iter().any(Option::is_some) {
+            self.file.punch(0, len)?;
+            self.frontier = len;
+            Ok(())
+        } else {
+            self.punch_to(len)
+        }
+    }
+
+    /// Frees exactly `start..end` (never below the frontier), without reaching
+    /// back to an aligned start: for formats whose header must stay.
+    pub(crate) fn punch_data(&mut self, start: u64, end: u64) -> Result<(), BoxErr> {
+        let start = start.max(self.frontier);
+        if end > start {
+            self.file.punch(start, end)?;
+            self.frontier = end;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn punch_to(&mut self, end: u64) -> Result<(), BoxErr> {
         if end > self.frontier {
-            punch_range(&self.file, punch_start(self.frontier), end)?;
+            self.file.punch(punch_start(self.frontier), end)?;
             self.frontier = end;
         }
         Ok(())
     }
 
     /// Stops the worker after it has synced everything it was given.
-    fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         self.tx.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -558,7 +832,17 @@ impl Freer {
     }
 
     /// Stops after an error: lets pending syncs complete but frees nothing more.
-    fn abort(self, entry: String, cause: BoxErr, report: Report) -> Error {
+    pub(crate) fn abort(self, entry: String, cause: BoxErr, report: Report) -> Error {
+        self.abort_with(entry, cause, report, true)
+    }
+
+    pub(crate) fn abort_with(
+        self,
+        entry: String,
+        cause: BoxErr,
+        report: Report,
+        rescuable: bool,
+    ) -> Error {
         let freed_up_to = self.frontier;
         self.finish();
         Error::ConsumeAborted {
@@ -566,6 +850,7 @@ impl Freer {
             freed_up_to,
             cause,
             report,
+            rescuable,
         }
     }
 }
@@ -588,7 +873,7 @@ fn punch_start(frontier: u64) -> u64 {
 
 /// Number of entries recorded in the end of central directory (zip64 aware),
 /// or `None` if it cannot be found.
-fn central_directory_count(f: &mut File, len: u64) -> io::Result<Option<u64>> {
+fn central_directory_count<R: Read + Seek>(f: &mut R, len: u64) -> io::Result<Option<u64>> {
     let tail_len = len.min(22 + 65535);
     f.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = vec![0u8; tail_len as usize];
@@ -652,13 +937,98 @@ fn read_entries<R: Read + Seek>(
             name,
             out_path,
             skip,
+            done: false,
         });
     }
     Ok(entries)
 }
 
+/// Offset of the first byte that is not zero: how much of the start of the
+/// archive an earlier consume run freed. Freed ranges read as zeros, quickly.
+pub(crate) fn freed_prefix(archive_path: &Path) -> io::Result<u64> {
+    let mut r = BufReader::with_capacity(1 << 20, source::Concat::open(archive_path)?);
+    let mut pos = 0u64;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(pos);
+        }
+        if let Some(i) = buf.iter().position(|&b| b != 0) {
+            return Ok(pos + i as u64);
+        }
+        let n = buf.len();
+        pos += n as u64;
+        r.consume(n);
+    }
+}
+
+/// Whether the archive has freed holes (allocated less than its length), the
+/// sign of an earlier consume run. A normal file never has them.
+pub(crate) fn has_holes(archive_path: &Path) -> bool {
+    match (source::allocated(archive_path), source::total_len(archive_path)) {
+        (Ok(a), Ok(l)) => a < l,
+        _ => false,
+    }
+}
+
+/// Whether `start..end` of the archive is all zeros (freed by an earlier
+/// run). Stops at the first other byte, so data that is still there costs
+/// almost nothing to check.
+pub(crate) fn range_is_zero(archive_path: &Path, start: u64, end: u64) -> io::Result<bool> {
+    if end <= start {
+        return Ok(false);
+    }
+    let mut f = source::Concat::open(archive_path)?;
+    f.seek(SeekFrom::Start(start))?;
+    let mut r = BufReader::with_capacity(1 << 20, f.take(end - start));
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(true);
+        }
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        let n = buf.len();
+        r.consume(n);
+    }
+}
+
+/// After an interrupted run: entries marked `done` must be in the folder
+/// already. Returns how many are, and records the ones that are missing.
+/// Refuses when none of them is there, since then this is not the folder the
+/// earlier run extracted to.
+pub(crate) fn check_done(entries: &mut [Entry], problems: &mut Vec<Problem>) -> Result<usize, Error> {
+    let mut found = 0;
+    let mut missing = 0;
+    for e in entries.iter_mut().filter(|e| e.done) {
+        e.skip = None;
+        let present = match (&e.out_path, e.kind) {
+            (Some(p), Kind::File) => p.is_file(),
+            (Some(p), Kind::Dir) => p.is_dir(),
+            (None, _) => false,
+        };
+        if present {
+            found += 1;
+        } else {
+            missing += 1;
+            problems.push(Problem {
+                name: e.name.clone(),
+                reason: "al vrijgegeven door een eerdere run, maar niet gevonden in de doelmap".into(),
+            });
+        }
+    }
+    if found == 0 && missing > 0 {
+        return Err(Error::Fatal(
+            "dit archief is al deels uitgepakt door een eerdere run die halverwege stopte; geef dezelfde doelmap op om verder te gaan"
+                .into(),
+        ));
+    }
+    Ok(found + missing)
+}
+
 /// Marks entries that would clash with each other or with existing files.
-fn preflight(entries: &mut [Entry], overwrite: bool) {
+pub(crate) fn preflight(entries: &mut [Entry], overwrite: bool) {
     // Windows paths are case-insensitive: compare lowercased, '/'-separated keys.
     fn key(p: &Path) -> String {
         p.to_string_lossy().replace('\\', "/").to_lowercase()
@@ -715,6 +1085,7 @@ fn extract_file<R: Read + Seek>(
     out_path: &Path,
     opts: &Options,
     written: &mut u64,
+    live: Option<&AtomicU64>,
 ) -> Result<File, BoxErr> {
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
@@ -736,6 +1107,9 @@ fn extract_file<R: Read + Seek>(
             }
             io::Write::write_all(&mut out, &buf[..n])?;
             *written += n as u64;
+            if let Some(l) = live {
+                l.store(*written, Ordering::Relaxed);
+            }
         }
         Ok(())
     })();
@@ -746,6 +1120,9 @@ fn extract_file<R: Read + Seek>(
             drop(out);
             let _ = fs::remove_file(out_path);
             *written = before;
+            if let Some(l) = live {
+                l.store(before, Ordering::Relaxed);
+            }
             Err(e)
         }
     }
@@ -755,7 +1132,7 @@ fn extract_file<R: Read + Seek>(
 ///
 /// Reads the 30-byte local header at `header_start` for the name and extra
 /// field lengths, then adds the compressed size from the central directory.
-pub fn data_end(f: &mut File, header_start: u64, compressed_size: u64) -> io::Result<u64> {
+pub fn data_end<R: Read + Seek>(f: &mut R, header_start: u64, compressed_size: u64) -> io::Result<u64> {
     f.seek(SeekFrom::Start(header_start))?;
     let mut h = [0u8; 30];
     f.read_exact(&mut h)?;
@@ -797,7 +1174,7 @@ fn set_sparse(f: &File) -> Result<(), BoxErr> {
 
 /// Deallocates the byte range [start, end) of a sparse file. The logical size does not change.
 #[cfg(windows)]
-fn punch_range(f: &File, start: u64, end: u64) -> Result<(), BoxErr> {
+pub(crate) fn punch_range(f: &File, start: u64, end: u64) -> Result<(), BoxErr> {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
@@ -874,7 +1251,7 @@ fn fallocate_punch(f: &File, start: u64, len: u64) -> Result<(), BoxErr> {
 
 /// Deallocates the byte range [start, end). The logical size does not change.
 #[cfg(target_os = "linux")]
-fn punch_range(f: &File, start: u64, end: u64) -> Result<(), BoxErr> {
+pub(crate) fn punch_range(f: &File, start: u64, end: u64) -> Result<(), BoxErr> {
     if end > start {
         fallocate_punch(f, start, end - start)?;
     }
@@ -887,7 +1264,7 @@ fn set_sparse(_f: &File) -> Result<(), BoxErr> {
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn punch_range(_f: &File, _start: u64, _end: u64) -> Result<(), BoxErr> {
+pub(crate) fn punch_range(_f: &File, _start: u64, _end: u64) -> Result<(), BoxErr> {
     Err("hole punching is alleen geimplementeerd voor Windows en Linux".into())
 }
 
@@ -901,4 +1278,25 @@ pub fn allocated_size(path: &Path) -> io::Result<u64> {
 #[cfg(not(any(windows, unix)))]
 pub fn allocated_size(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.len())
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::folder_name;
+    use std::path::Path;
+
+    #[test]
+    fn strips_archive_extensions() {
+        let f = |s: &str| folder_name(Path::new(s)).unwrap();
+        assert_eq!(f("foto.zip"), "foto");
+        assert_eq!(f("foto.tar.gz"), "foto");
+        assert_eq!(f("foto.TGZ"), "foto");
+        assert_eq!(f("foto.7z.001"), "foto");
+        assert_eq!(f("foto.part1.rar"), "foto");
+        assert_eq!(f("foto.part"), "foto.part");
+        assert_eq!(f("schijf.img.xz"), "schijf.img");
+        assert_eq!(f("v1.2.zip"), "v1.2");
+        assert_eq!(f(".zip"), ".zip");
+        assert_eq!(f("geen-extensie"), "geen-extensie");
+    }
 }

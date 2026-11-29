@@ -8,10 +8,12 @@ use spacezip::{Error, Options, Report, allocated_size, extract};
 const NORMAL: Options = Options {
     consume: false,
     overwrite: false,
+    allow_solid: false,
 };
 const CONSUME: Options = Options {
     consume: true,
     overwrite: false,
+    allow_solid: false,
 };
 
 fn run(archive: &std::path::Path, dest: &std::path::Path, opts: &Options) -> Result<Report, Error> {
@@ -263,6 +265,7 @@ fn exact_duplicate_names_are_detected() {
     let over = Options {
         consume: true,
         overwrite: true,
+        allow_solid: false,
     };
     let dest = t.path().join("over");
     let r = run(&a, &dest, &over).unwrap();
@@ -282,6 +285,7 @@ fn case_only_duplicates_keep_last_with_overwrite() {
     let over = Options {
         consume: false,
         overwrite: true,
+        allow_solid: false,
     };
     let r = run(&a, &dest, &over).unwrap();
     assert!(r.problems.is_empty(), "{:?}", r.problems);
@@ -334,6 +338,7 @@ fn existing_files_are_kept_unless_overwrite() {
     let over = Options {
         consume: true,
         overwrite: true,
+        allow_solid: false,
     };
     let r = run(&a, &dest, &over).unwrap();
     assert!(r.problems.is_empty());
@@ -389,4 +394,66 @@ fn corrupt_entry_aborts_consume_with_partial_state() {
     assert!(dest.join("d3.bin").exists());
     assert_eq!(fs::read(dest.join("d3.bin")).unwrap(), random_bytes(300_000, 303));
     assert!(r.problems.iter().any(|p| p.name == "d2.bin"));
+}
+
+#[test]
+fn live_counter_follows_written_bytes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let t = TempDir::new("live");
+    let items = vec![stored("groot.bin", random_bytes(3 << 20, 9)), file("klein.txt", text_bytes(5000, 2))];
+    let a = write_archive(t.path(), "a.zip", &build_zip(&items));
+    let live = Arc::new(AtomicU64::new(0));
+    let seen = live.clone();
+    let mut at_entry = Vec::new();
+    let r = spacezip::extract_live(&a, &t.path().join("uit"), &NORMAL, |p| {
+        at_entry.push((p.written, seen.load(Ordering::Relaxed)))
+    }, Some(live.clone()))
+    .unwrap();
+    assert_eq!(live.load(Ordering::Relaxed), r.written);
+    assert_eq!(at_entry.len(), 2);
+    assert!(at_entry.iter().all(|(w, l)| w == l), "{at_entry:?}");
+}
+
+/// Runs consume and stops it hard after `after` entries, as a crash would.
+fn crash_after(archive: &std::path::Path, dest: &std::path::Path, opts: &Options, after: usize) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = extract(archive, dest, opts, |p| {
+            if p.done == after {
+                panic!("gesimuleerde crash");
+            }
+        });
+    }));
+    assert!(r.is_err(), "de run had moeten crashen");
+}
+
+#[test]
+fn consume_resumes_after_a_crash() {
+    let t = TempDir::new("resume-zip");
+    let items: Vec<Item> = (0..8).map(|i| file(&format!("d{i}.bin"), random_bytes(2 << 20, 30 + i))).collect();
+    let a = write_archive(t.path(), "a.zip", &build_zip(&items));
+    let dest = t.path().join("uit");
+    crash_after(&a, &dest, &CONSUME, 6);
+    assert!(a.exists());
+    // The archive start is freed, and a half written file is left over.
+    assert!(allocated_size(&a).unwrap() < fs::metadata(&a).unwrap().len());
+    fs::write(dest.join("d6.bin"), b"half").unwrap();
+
+    let r = run(&a, &dest, &CONSUME).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    assert!(r.resumed > 0, "niets hervat");
+    assert!(r.archive_deleted && !a.exists());
+    assert_files_match(&dest, &items);
+}
+
+#[test]
+fn resume_needs_the_same_folder() {
+    let t = TempDir::new("resume-elders");
+    let items: Vec<Item> = (0..8).map(|i| file(&format!("d{i}.bin"), random_bytes(2 << 20, 40 + i))).collect();
+    let a = write_archive(t.path(), "a.zip", &build_zip(&items));
+    crash_after(&a, &t.path().join("uit"), &CONSUME, 6);
+    match run(&a, &t.path().join("ergens-anders"), &CONSUME) {
+        Err(Error::Fatal(e)) => assert!(e.to_string().contains("dezelfde doelmap"), "{e}"),
+        other => panic!("verwacht weigering, kreeg {other:?}"),
+    }
 }

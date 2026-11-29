@@ -3,18 +3,49 @@ name = "spacezip"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["shell"]
+
 [features]
 default = ["zstd"]
 # zstd is the only compression method that needs a C compiler. Turning it off
 # (--no-default-features) allows cross-compiling to Linux from Windows without one.
-zstd = ["zip/zstd"]
+zstd = ["zip/zstd", "dep:zstd", "sevenz-rust2/zstd"]
 
 [dependencies]
 # The zip crate's defaults, with zstd moved behind our own feature.
 zip = { version = "9.8.2", default-features = false, features = ["aes-crypto", "bzip2", "deflate64", "deflate", "lzma", "ppmd", "time", "xz"] }
+# Pure-Rust RAR reader. Without default features: no writer, no crypto, no threads.
+rars = { version = "0.13.1", default-features = false }
+# tar and its compressed forms; all pure Rust (zstd excepted, see the feature).
+tar = { version = "0.4.46", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "optimization", "xz"] }
+bzip2 = "0.6.1"
+zstd = { version = "0.14", optional = true }
+# 7z, pure Rust. Decoders only.
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
+
+# The codecs are very slow unoptimised; this keeps `cargo test` quick.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.rars]
+opt-level = 3
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+# The writer is only used by the tests, to generate RAR4 and RAR5 archives.
+rars = { version = "0.13.1", default-features = false, features = ["write", "encryption"] }
+# Writers for test archives: xz and 7z.
+lzma-rust2 = { version = "0.25.0", default-features = false, features = ["std", "encoder", "xz"] }
+sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["compress", "aes256"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Win32_Security"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Registry", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Foundation", "Foundation_Collections", "ApplicationModel", "Management_Deployment", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_System_Threading"] }
+windows-numerics = "0.3.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

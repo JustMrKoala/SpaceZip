@@ -1,20 +1,26 @@
-# Benchmark: spacezip (normaal en --consume) tegen 7z x en tar.
-# Maak eerst het archief: cargo run --release --example genbench -- bench\big.zip
-param([int]$Runs = 2, [int]$Settle = 8)
+# Benchmark: spacezip (normaal en --consume) tegen 7z x, tar en (voor RAR) WinRAR.
+# Zip:  cargo run --release --example genbench -- bench\big.zip
+# RAR:  pak big.zip uit naar bench\src en maak bench\big.rar met: Rar.exe a -r -ma5 -m1 ..\big.rar *
+param([string]$Archive = "big.zip", [int]$Runs = 2, [int]$Settle = 8)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $exe = Join-Path $root "target\release\spacezip.exe"
-$zip = Join-Path $PSScriptRoot "big.zip"
-$copy = Join-Path $PSScriptRoot "copy.zip"
+$zip = Join-Path $PSScriptRoot $Archive
+$ext = [IO.Path]::GetExtension($zip)
+$copy = Join-Path $PSScriptRoot ("copy" + $ext)
 $out = Join-Path $PSScriptRoot "out"
 # De echte exe, niet een shim (anders meet TotalProcessorTime de shim in plaats van 7z).
 $seven = if (Test-Path "$env:ProgramFiles\7-Zip\7z.exe") { "$env:ProgramFiles\7-Zip\7z.exe" } else { (Get-Command 7z).Source }
+$winrar = "$env:ProgramFiles\WinRAR\Rar.exe"
 
 $cases = [ordered]@{
     "spacezip"           = @($exe, @("-q", $zip, $out))
     "spacezip --consume" = @($exe, @("-q", "--consume", "--yes", $copy, $out))
     "7z x"               = @($seven, @("x", "-y", "-o$out", $zip))
     "tar -xf"            = @("$env:WINDIR\system32\tar.exe", @("-xf", $zip, "-C", $out))
+}
+if ($ext -eq ".rar" -and (Test-Path $winrar)) {
+    $cases["rar x (WinRAR)"] = @($winrar, @("x", "-idq", "-y", $zip, "$out\"))
 }
 
 foreach ($name in $cases.Keys) {

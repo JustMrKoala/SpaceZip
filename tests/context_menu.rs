@@ -48,15 +48,18 @@ fn install_and_uninstall_in_test_root() {
     let root = TestRoot::new();
     let exe = r"C:\Pad met spaties\spacezip.exe";
     let written = cm::install(&root.0, exe).unwrap();
-    assert_eq!(written.len(), 6);
+    assert_eq!(written.len(), 6 * cm::EXTENSIONS.len());
 
     let base = cm::shell_key(&root.0);
-    for v in &VERBS {
-        let key = format!(r"{base}\{}", v.key);
-        assert_eq!(cm::read_string(&key, "").unwrap().as_deref(), Some(v.label));
-        let cmd = cm::read_string(&format!(r"{key}\command"), "").unwrap().unwrap();
-        assert_eq!(cmd, format!("\"{exe}\" {}", v.args));
+    for ext in cm::EXTENSIONS {
+        for v in &VERBS {
+            let key = format!(r"{}\{}", cm::shell_key_for(&root.0, ext), v.key);
+            assert_eq!(cm::read_string(&key, "").unwrap().as_deref(), Some(v.label), "{ext}");
+            let cmd = cm::read_string(&format!(r"{key}\command"), "").unwrap().unwrap();
+            assert_eq!(cmd, format!("\"{exe}\" {}", v.args));
+        }
     }
+    assert!(cm::EXTENSIONS.contains(&".rar"));
     let labels: Vec<&str> = VERBS.iter().map(|v| v.label).collect();
     assert!(labels.iter().any(|l| l.contains("Hier uitpakken")));
     assert!(labels.iter().any(|l| l.contains("Uitpakken naar map")));
@@ -64,7 +67,7 @@ fn install_and_uninstall_in_test_root() {
 
     // Installing twice is fine, uninstall removes exactly our three verbs.
     cm::install(&root.0, exe).unwrap();
-    assert_eq!(cm::uninstall(&root.0).unwrap(), 3);
+    assert_eq!(cm::uninstall(&root.0).unwrap(), 3 * cm::EXTENSIONS.len());
     for v in &VERBS {
         assert_eq!(cm::read_string(&format!(r"{base}\{}", v.key), "").unwrap(), None);
     }
@@ -84,7 +87,7 @@ fn uninstall_leaves_other_verbs_alone() {
         .status()
         .unwrap();
     assert!(st.success());
-    assert_eq!(cm::uninstall(&root.0).unwrap(), 3);
+    assert_eq!(cm::uninstall(&root.0).unwrap(), 3 * cm::EXTENSIONS.len());
     assert_eq!(cm::read_string(&other, "").unwrap().as_deref(), Some("Iets anders"));
 }
 
@@ -107,7 +110,8 @@ fn cli_install_dry_run_and_uninstall() {
 
     let o = spacezip(&["uninstall-context-menu"], &root.0);
     assert_eq!(o.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("3 SpaceZip-optie"));
+    let removed = format!("{} SpaceZip-optie", 3 * cm::EXTENSIONS.len());
+    assert!(String::from_utf8_lossy(&o.stdout).contains(&removed));
 }
 
 #[test]

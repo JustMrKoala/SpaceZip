@@ -71,7 +71,7 @@ Een zip-extractor (Windows eerst) die tijdens het uitpakken het al verwerkte dee
 ### 6. Overige formaten en platforms (later)
 - Linux-variant via `fallocate`. **Gedaan** (zie "Stand stap 6" onderaan).
 - 7z: packed streams hebben bekende offsets. Haalbaar met een crate of een eigen parser.
-- RAR: gesloten formaat, lage prioriteit.
+- RAR: **gedaan** (zie "Stand RAR" onderaan).
 
 ## Verificatie (vóór elke wijziging afronden)
 
@@ -97,7 +97,24 @@ Vergelijk daarna de hashes van `out_normal` en `out_consume` en noteer de gemete
 - `windows` is nu een Windows-only en `libc` een Unix-only dependency. zstd zit achter een eigen feature (standaard aan), omdat dat de enige C-afhankelijkheid is en cross-compileren zonder C-compiler anders niet lukt.
 - Getest door te cross-compileren naar `x86_64-unknown-linux-musl` (met `rust-lld`, `--no-default-features`) en de testbinaries in WSL Ubuntu te draaien (`bench/linux_tests.sh`): alle 25 niet-Windows-tests slagen op tmpfs en op ext4. Op drvfs (`/mnt/c`) weigert `--consume` vooraf zonder iets te wijzigen.
 - Niet gedaan: een native build op een echte Linux-machine (dus met zstd) en een meting van de piek op Linux buiten de tests.
-- 7z en RAR: niet in deze ronde.
+- 7z: nog niet. RAR: zie hieronder.
+
+### Stand RAR
+- Decoder: `rars` 0.13 (puur Rust, Apache-2.0, zonder default features: geen writer, crypto of threads). Gekozen boven UnRAR (`unrar-ng-sys`, C++ met een eigen, niet-vrije licentie, en dan kan cross-compileren zonder C++-compiler niet meer) en boven `rar-rs` (jonger, minder gebruikt). Gemeten met een probe: rars leest per entry precies de `data_range`, in volgorde, nooit terug, en roept de callback voor entry i+1 pas aan als i gelezen en gecontroleerd is.
+- Code: `src/rar.rs`. Formaat wordt herkend aan de signatuur (`detect_format`), niet aan de extensie. Dezelfde preflight, `Freer` (achtergrondsync) en hole punching als zip.
+- Vrijgeven: per entry alleen de data (`Freer::push_data`), de headers blijven tot het eind staan. Zonder dat is een afgebroken RAR niet meer te openen (getest: ook 7-Zip niet), omdat de lezer alle headers vanaf het begin leest. Met de headers erin is de rest te redden met een gewone run naar dezelfde doelmap (getest voor RAR4 en RAR5).
+- Solid: werkt, maar alleen met `--allow-solid`, omdat na een fout halverwege de rest niet meer te decoderen is (`ConsumeAborted { rescuable: false }`).
+- Niet met `--consume`: meerdelige sets (normaal uitpakken werkt wel, via `extract_with_volumes`), RAR 1.3/1.4. Versleutelde entries: overgeslagen; `rar -hp` (versleutelde headers): niet te openen.
+- Contextmenu ook voor `.rar` (`context_menu::EXTENSIONS`).
+- Tests: `tests/rar.rs` met archieven van de rars-writer (RAR4 als "Rar29" en RAR5; WinRAR 7 kan geen RAR4 meer maken) en WinRAR 7.10-fixtures in `tests/fixtures/rar` (`make.ps1`).
+- Open: `--consume` voor meerdelige sets (elk deel na afloop verwijderen), en een meting met een groter solid archief.
+
+### Installer (Setup.exe)
+- `Setup.exe` is een kopie van `spacezip.exe` (`installer\build-setup.ps1`). Met "setup" in de naam en zonder argumenten start het de installatie; daarnaast `spacezip install` en `spacezip uninstall`. Code in `src/install.rs`, registry-helpers in `src/registry.rs`.
+- Installeert naar `%LOCALAPPDATA%\Programs\SpaceZip`, optioneel PATH (HKCU\Environment, type REG_EXPAND_SZ blijft behouden, daarna `WM_SETTINGCHANGE`) en contextmenu, en registreert in "Apps en onderdelen" (HKCU\...\Uninstall\SpaceZip).
+- Uninstall vanuit de geïnstalleerde exe zelf: een verborgen `cmd` verwijdert na een paar seconden alleen `spacezip.exe` en daarna de map, maar alleen als die leeg is.
+- De eerdere IExpress-versie met `install.ps1` is vervangen; die verborg het installatievenster (`ShowInstallProgramWindow=1`).
+- Getest in `tests/install.rs` onder `SPACEZIP_REGISTRY_PREFIX` (testsleutel onder HKCU). Niet getest: de interactieve vragen met een echte dubbelklik, en installatie op de echte registry.
 
 ## Buiten scope voor nu
 

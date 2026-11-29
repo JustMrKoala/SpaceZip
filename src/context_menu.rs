@@ -1,4 +1,4 @@
-//! Explorer context menu for `.zip` files (Windows, current user only).
+//! Explorer context menu for archives (Windows, current user only).
 //!
 //! The verbs are written under
 //! `HKCU\<root>\SystemFileAssociations\.zip\shell\SpaceZip.*`, where `<root>`
@@ -30,27 +30,32 @@ pub const VERBS: [Verb; 3] = [
     Verb {
         key: "SpaceZip.ExtractHere",
         label: "SpaceZip: Hier uitpakken",
-        args: r#"--here --pause "%1""#,
+        args: r#"--here --popup "%1""#,
     },
     Verb {
         key: "SpaceZip.ExtractToFolder",
         label: "SpaceZip: Uitpakken naar map",
-        args: r#"--to-folder --pause "%1""#,
+        args: r#"--to-folder --popup "%1""#,
     },
-    // No --yes: the console window asks for confirmation before anything is freed.
+    // No --yes: the popup asks for confirmation before anything is freed.
     Verb {
         key: "SpaceZip.ExtractAndDelete",
         label: "SpaceZip: Uitpakken en archief verwijderen",
-        args: r#"--to-folder --consume --pause "%1""#,
+        args: r#"--to-folder --consume --popup "%1""#,
     },
 ];
 
-/// The registry root to use: [`ROOT_ENV`] if set, otherwise [`DEFAULT_ROOT`].
+/// The registry root to use: [`ROOT_ENV`] if set, else `<prefix>\Software\Classes`
+/// when [`crate::install::PREFIX_ENV`] is set, otherwise [`DEFAULT_ROOT`].
 pub fn root_from_env() -> Result<String, String> {
-    match std::env::var(ROOT_ENV) {
-        Ok(r) => validate_root(&r).map(|_| r),
-        Err(_) => Ok(DEFAULT_ROOT.to_string()),
+    if let Ok(r) = std::env::var(ROOT_ENV) {
+        return validate_root(&r).map(|_| r);
     }
+    if let Ok(p) = std::env::var(crate::install::PREFIX_ENV) {
+        let r = format!(r"{p}\Software\Classes");
+        return validate_root(&r).map(|_| r);
+    }
+    Ok(DEFAULT_ROOT.to_string())
 }
 
 fn validate_root(root: &str) -> Result<(), String> {
@@ -67,9 +72,17 @@ fn validate_root(root: &str) -> Result<(), String> {
     }
 }
 
-/// Key (relative to HKCU) that holds the verbs.
+/// File types that get the menu.
+pub const EXTENSIONS: [&str; 13] = [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".zst", ".tzst", ".bz2", ".tbz2", ".001"];
+
+/// Key (relative to HKCU) that holds the verbs for `.zip`.
 pub fn shell_key(root: &str) -> String {
-    format!(r"{root}\SystemFileAssociations\.zip\shell")
+    shell_key_for(root, ".zip")
+}
+
+/// Key (relative to HKCU) that holds the verbs for one extension.
+pub fn shell_key_for(root: &str, ext: &str) -> String {
+    format!(r"{root}\SystemFileAssociations\{ext}\shell")
 }
 
 /// A key with the string values to write in it (empty name = default value).
@@ -81,9 +94,9 @@ pub struct KeyValues {
 
 /// Everything `install` writes, without writing it. Used for `--dry-run` and tests.
 pub fn plan(root: &str, exe: &str) -> Vec<KeyValues> {
-    let base = shell_key(root);
     let mut out = Vec::new();
-    for v in &VERBS {
+    for (ext, v) in EXTENSIONS.iter().flat_map(|e| VERBS.iter().map(move |v| (e, v))) {
+        let base = shell_key_for(root, ext);
         out.push(KeyValues {
             key: format!(r"{base}\{}", v.key),
             values: vec![
@@ -100,112 +113,7 @@ pub fn plan(root: &str, exe: &str) -> Vec<KeyValues> {
 }
 
 #[cfg(windows)]
-mod reg {
-    use super::*;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
-    use windows::Win32::System::Registry::*;
-    use windows::core::PCWSTR;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    fn check(e: WIN32_ERROR, what: &str) -> io::Result<()> {
-        if e.is_ok() {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::Error::from_raw_os_error(e.0 as i32).kind(),
-                format!("{what}: {}", io::Error::from_raw_os_error(e.0 as i32)),
-            ))
-        }
-    }
-
-    struct Key(HKEY);
-    impl Drop for Key {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-
-    pub fn write(kv: &KeyValues) -> io::Result<()> {
-        let mut h = HKEY::default();
-        let k = wide(&kv.key);
-        check(
-            unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    PCWSTR(k.as_ptr()),
-                    None,
-                    PCWSTR::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE,
-                    None,
-                    &mut h,
-                    None,
-                )
-            },
-            &format!("kan HKCU\\{} niet aanmaken", kv.key),
-        )?;
-        let key = Key(h);
-        for (name, value) in &kv.values {
-            let n = wide(name);
-            let data: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
-            check(
-                unsafe { RegSetValueExW(key.0, PCWSTR(n.as_ptr()), None, REG_SZ, Some(&data)) },
-                &format!("kan waarde '{name}' in HKCU\\{} niet zetten", kv.key),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Deletes a key and everything below it. Returns false if it did not exist.
-    pub fn delete_tree(key: &str) -> io::Result<bool> {
-        let k = wide(key);
-        let e = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())) };
-        if e == ERROR_FILE_NOT_FOUND {
-            return Ok(false);
-        }
-        check(e, &format!("kan HKCU\\{key} niet verwijderen"))?;
-        // RegDeleteTreeW removes the subtree but leaves the key itself.
-        let e = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())) };
-        if e != ERROR_FILE_NOT_FOUND {
-            check(e, &format!("kan HKCU\\{key} niet verwijderen"))?;
-        }
-        Ok(true)
-    }
-
-    /// Reads a string value, `None` if the key or value does not exist.
-    pub fn read_string(key: &str, name: &str) -> io::Result<Option<String>> {
-        let mut h = HKEY::default();
-        let k = wide(key);
-        let e = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), None, KEY_QUERY_VALUE, &mut h) };
-        if e == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        check(e, &format!("kan HKCU\\{key} niet openen"))?;
-        let key_h = Key(h);
-        let n = wide(name);
-        let mut len = 0u32;
-        let e = unsafe { RegQueryValueExW(key_h.0, PCWSTR(n.as_ptr()), None, None, None, Some(&mut len)) };
-        if e == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        check(e, "kan waarde niet lezen")?;
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        let e = unsafe {
-            RegQueryValueExW(key_h.0, PCWSTR(n.as_ptr()), None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len))
-        };
-        check(e, "kan waarde niet lezen")?;
-        buf.truncate(len as usize / 2);
-        while buf.last() == Some(&0) {
-            buf.pop();
-        }
-        Ok(Some(String::from_utf16_lossy(&buf)))
-    }
-}
+use crate::registry as reg;
 
 /// Writes all verbs. Existing SpaceZip verbs are replaced.
 #[cfg(windows)]
@@ -213,20 +121,28 @@ pub fn install(root: &str, exe: &str) -> io::Result<Vec<KeyValues>> {
     validate_root(root).map_err(io::Error::other)?;
     let p = plan(root, exe);
     for kv in &p {
-        reg::write(kv)?;
+        let values: Vec<(&str, reg::Value)> = kv
+            .values
+            .iter()
+            .map(|(n, v)| (n.as_str(), reg::Value::Sz(v.clone())))
+            .collect();
+        reg::write(&kv.key, &values)?;
     }
     Ok(p)
 }
 
-/// Removes the SpaceZip verbs (and nothing else). Returns how many were present.
+/// Removes the SpaceZip verbs (and nothing else), for every extension.
+/// Returns how many were present.
 #[cfg(windows)]
 pub fn uninstall(root: &str) -> io::Result<usize> {
     validate_root(root).map_err(io::Error::other)?;
-    let base = shell_key(root);
     let mut n = 0;
-    for v in &VERBS {
-        if reg::delete_tree(&format!(r"{base}\{}", v.key))? {
-            n += 1;
+    for ext in EXTENSIONS {
+        let base = shell_key_for(root, ext);
+        for v in &VERBS {
+            if reg::delete_tree(&format!(r"{base}\{}", v.key))? {
+                n += 1;
+            }
         }
     }
     Ok(n)
@@ -266,19 +182,19 @@ mod tests {
     #[test]
     fn plan_has_three_verbs_with_quoted_paths() {
         let p = plan(r"Software\SpaceZipTest", r"C:\Program Files\sz\spacezip.exe");
-        assert_eq!(p.len(), 6);
+        assert_eq!(p.len(), 6 * EXTENSIONS.len());
         let cmds: Vec<&String> = p
             .iter()
             .filter(|kv| kv.key.ends_with(r"\command"))
             .map(|kv| &kv.values[0].1)
             .collect();
-        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds.len(), 3 * EXTENSIONS.len());
         for c in &cmds {
             assert!(c.starts_with(r#""C:\Program Files\sz\spacezip.exe" "#), "{c}");
             assert!(c.ends_with(r#""%1""#), "{c}");
         }
         // Only the delete verb consumes, and it never skips the confirmation.
-        assert_eq!(cmds.iter().filter(|c| c.contains("--consume")).count(), 1);
+        assert_eq!(cmds.iter().filter(|c| c.contains("--consume")).count(), EXTENSIONS.len());
         assert!(cmds.iter().all(|c| !c.contains("--yes") && !c.contains(" -y")));
         assert!(p[0].key.starts_with(r"Software\SpaceZipTest\SystemFileAssociations\.zip\shell\SpaceZip."));
     }
